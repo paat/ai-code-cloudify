@@ -1,0 +1,444 @@
+﻿Architectural Specification for Local LLM-Based Code Repository Anonymization and Secret Extraction
+
+
+
+
+1. Executive Summary
+
+
+The migration of legacy and local-first codebases to cloud environments represents a pivotal transformation in modern software engineering, yet it introduces profound security risks regarding data exposure. A prevalent vulnerability in this transition is the presence of "hard-coded secrets"—API keys, database credentials, internal IP addresses, and Personally Identifiable Information (PII)—embedded directly within source code. While effective for local development, these literals become critical security liabilities when uploaded to shared or cloud-hosted repositories. This report articulates a comprehensive architectural specification for a Local Automated Anonymization System. The proposed solution leverages a locally hosted Large Language Model (LLM) via llama.cpp to traverse code repositories, semantically identify sensitive parameters, and refactor code to utilize environment variables, all while strictly preserving the original execution logic.
+The core design philosophy detailed herein prioritizes Data Sovereignty and Deterministic Safety. By utilizing a local inference engine, the system ensures that sensitive proprietary code is never transmitted to third-party API providers, mitigating compliance risks associated with GDPR and corporate secrecy. Furthermore, the system rejects the "generative rewrite" approach common in AI coding assistants, which is prone to hallucination and logic drift. Instead, it adopts a "Semantic Identification, Syntactic Patching" paradigm. The LLM is constrained to act solely as a detection oracle—identifying what is sensitive—while trusted, deterministic Abstract Syntax Tree (AST) parsers perform the code modification. This ensures that the application's logic remains mathematically invariant.1
+This specification outlines the technical requirements for building this solution, including the integration of llama.cpp server APIs, the use of GBNF grammars for structured JSON output, and the implementation of multi-language AST manipulation strategies. It further defines the data management lifecycle required to produce the two mandatory artifacts: a Real Values Collection (a secure .env file) for deployment, and an Obfuscated Values Collection (an audit log) for verification. The resulting system bridges the gap between local prototyping and secure cloud deployment through automated, intelligent, and safe refactoring.
+
+
+2. The Imperative of Secure Cloud Migration and Secret Management
+
+
+
+
+2.1 The Challenge of Hard-Coded Secrets
+
+
+In the initial stages of software development, particularly in rapid prototyping or internal tooling, developers often prioritize velocity over strict security configuration. This leads to the embedding of configuration parameters directly into the source code. A variable definition such as api_key = "sk_live_..." is functionally efficient in a local environment but catastrophic in a cloud repository. Once committed, these secrets can be harvested by automated scanners, leading to unauthorized access, data breaches, and financial liability.3
+Traditional remediation involves manual auditing, which is labor-intensive and error-prone, or the use of regex-based scanners (e.g., Gitleaks, TruffleHog). While regex scanners excel at identifying high-entropy strings like AWS keys, they fail to identify "semantic secrets"—values that look benign but are sensitive in context, such as a hardcoded password "Hunter2" or an internal email address.4 The user's requirement for an AI-driven solution addresses this gap by leveraging the semantic understanding of LLMs to detect secrets that defy pattern matching.
+
+
+2.2 The Necessity of Local Inference
+
+
+The utilization of a local AI model is a strict requirement derived from the need for absolute data privacy. Transmitting full source code to cloud-based LLMs (like OpenAI or Anthropic) for cleaning constitutes a data leak in itself. Even with data processing agreements, the risk of interception or accidental retention persists.
+By hosting the model locally using llama.cpp, the proposed solution ensures:
+1. Air-Gapped Operation: The sanitization process can occur without an internet connection, guaranteeing zero data exfiltration.5
+2. Cost Control: Processing large repositories with millions of tokens incurs zero marginal cost beyond electricity, unlike pay-per-token cloud APIs.6
+3. Model Specialization: Developers can select specific coding-optimized quantized models (e.g., DeepSeek-Coder or Qwen-Coder) that fit their specific hardware constraints.7
+
+
+2.3 Defining Logic Preservation
+
+
+The constraint "does not alter logic" is the most critical technical requirement. In the context of refactoring, logic preservation means that the Abstract Syntax Tree (AST) of the program must remain structurally identical before and after the transformation, with the exception of the specific leaf nodes representing the data values.
+If the original code is:
+
+
+Python
+
+
+
+
+def connect():
+   return database.connect("admin", "password123")
+
+A logic-preserving transformation must result in:
+
+
+Python
+
+
+
+
+def connect():
+   return database.connect(os.getenv("DB_USER"), os.getenv("DB_PASS"))
+
+Any alteration to the function name, the import structure (other than adding os), or the control flow constitutes a violation of the requirement. This necessitates a solution that divorces the identification of the secret (AI task) from the rewriting of the code (algorithmic task).1
+
+
+3. System Architecture and Design Philosophy
+
+
+The architectural design of the solution is composed of four distinct layers: the Ingestion Layer, the Intelligence Layer (Inference), the Transformation Layer, and the Persistence Layer. Each layer operates with strict contracts to ensure stability and auditability.
+
+
+3.1 High-Level Data Flow
+
+
+The data flow pipeline transforms raw, unsafe source code into sanitized, cloud-ready code through a series of deterministic and probabilistic steps.
+Stage
+	Component
+	Input
+	Operation
+	Output
+	1. Ingestion
+	File Walker
+	Local Folder
+	Recursive traversal, filtering binaries/git.
+	Filtered File List
+	2. Analysis
+	Hybrid Engine
+	Source Code
+	Regex Scanning + LLM Semantic Analysis.
+	List of SecretCandidates
+	3. Resolution
+	Registry Manager
+	Candidates
+	Deduplication, Naming Conflict Resolution.
+	SecretMapping (Global)
+	4. Transformation
+	AST Patcher
+	Code + Mapping
+	Abstract Syntax Tree Modification.
+	Sanitized Code
+	5. Persistence
+	Serializer
+	Mappings
+	File Writing.
+	.env, Audit Log
+	
+
+3.2 The Hybrid Analysis Engine
+
+
+Relying solely on an LLM for secret detection is inefficient and potentially unreliable for high-entropy strings. A hybrid approach combines the speed of deterministic pattern matching with the depth of semantic analysis.
+* Deterministic Pass: A pre-computation step runs high-fidelity regular expressions against the code. Patterns for standard secrets (e.g., AKIA... for AWS, sk_live... for Stripe) are detected instantly. This reduces the cognitive load on the LLM and catches standard keys that might otherwise be hallucinated or missed due to tokenization issues.
+* Semantic Pass: The LLM is tasked with finding "contextual secrets." It reads the code to understand variable names (e.g., db_password, private_key_path) and identifies the literal values assigned to them. This pass captures the "long tail" of hard-coded configurations that regex cannot define.4
+
+
+3.3 The "Identify and Patch" Philosophy
+
+
+A fundamental design decision is to prevent the LLM from writing code. Generative AI is non-deterministic; asking it to "output the fixed file" often results in subtle corruptions, such as dropped comments, changed formatting, or hallucinated optimization.1
+Instead, the system utilizes the LLM as a Metadata Extractor. The LLM outputs a JSON object describing the secret:
+
+
+JSON
+
+
+
+
+{
+ "line_number": 42,
+ "original_value": "supersecret",
+ "suggested_env_var": "API_SECRET_KEY"
+}
+
+This metadata is passed to a trusted Python script which uses AST parsing libraries (libcst for Python, tree-sitter for polyglot support) to perform the actual surgical replacement. This guarantees that the only bytes changed in the file are those corresponding to the secret value.9
+
+
+4. The Inference Core: Llama.cpp and Local Intelligence
+
+
+The intelligence core of the system is the llama.cpp server. This section details the configuration, API interaction, and output constraints necessary to make the LLM a reliable component of the pipeline.
+
+
+4.1 Server Architecture and Configuration
+
+
+The llama.cpp project provides a lightweight, C++ based inference engine that supports GGUF model formats, optimized for Apple Silicon (Metal) and AVX2/AVX512 on standard CPUs. The server binary included in the distribution hosts an OpenAI-compatible REST API, allowing the application logic to interact with the model using standard HTTP requests or the OpenAI Python client.11
+Model Selection:
+For the specific task of reading code and identifying variables, general-purpose chat models (like Llama-3-Chat) are often insufficient. They may prioritize conversational fluency over technical accuracy. Research suggests using models fine-tuned specifically for code analysis, such as:
+* DeepSeek-Coder-Instruct: Demonstrates state-of-the-art performance in code comprehension.
+* Qwen2.5-Coder: Highly efficient at smaller sizes (7B), making it ideal for local execution on consumer laptops.7
+* Quantization: A quantization level of Q4_K_M or Q5_K_M is recommended. This reduces memory usage (e.g., a 7B model requires ~5GB RAM) with negligible loss in reasoning capability for this specific task.7
+Server Command Specification:
+To support the analysis of large source files, the server must be initialized with an extended context window. The default 512 or 2048 tokens is insufficient for most code files.
+
+
+Bash
+
+
+
+
+./server -m models/deepseek-coder-6.7b-instruct.Q5_K_M.gguf \
+ -c 16384 \
+ --n-gpu-layers -1 \
+ --host 127.0.0.1 --port 8080
+
+* -c 16384: Sets the context window to 16k tokens. If a file exceeds this, the application logic must handle chunking.13
+* --n-gpu-layers -1: Offloads all layers to the GPU if available (essential for speed).
+
+
+4.2 Constrained Output via GBNF Grammars
+
+
+A critical challenge in using LLMs for automation is "chatty" or unstructured output. If the system prompts the model to "Find secrets," the model might respond with "Sure, here is what I found..." followed by a bulleted list. Parsing this is fragile.
+llama.cpp supports GBNF (GGML Backus-Naur Form) Grammars, which constrain the model's token sampling process. By providing a grammar file, we force the model to output only valid JSON that conforms to a strict schema. This eliminates the need for post-processing regex and ensures the output is always machine-readable.15
+The Importance of Grammar for Reliability:
+Standard prompting asks the model to "please output JSON." The model might comply, or it might output Markdown code blocks, or it might cut off mid-JSON. With GBNF, the inference engine rejects any token that does not complete a valid JSON structure. This effectively turns the probabilistic LLM into a deterministic parser generator.17
+Specification for Secret Extraction Grammar:
+The grammar must define a JSON array of objects. Each object must capture the location, value, and semantic label of the secret.
+
+
+Code snippet
+
+
+
+
+root   ::= json_arr
+json_arr ::= "[" space ( json_obj ( "," space json_obj )* )? "]"
+json_obj ::= "{" space members "}"
+members  ::= pair ( "," space pair )*
+pair     ::= "\"original_value\"" ":" space string "," space "\"line_number\"" ":" space number "," space "\"suggested_env_var\"" ":" space string "," space "\"confidence\"" ":" space float
+string   ::= "\"" ( [^"\\] | "\\". )* "\""
+number   ::= [0-9]+
+float    ::= [0-9]+ "." [0-9]+
+space    ::= [ \t\n]*
+
+This grammar forces the API to return a structured list, such as:
+``.16
+
+
+4.3 Prompt Engineering for Anonymization
+
+
+The system prompt must clearly define the persona and the boundaries of the task. The persona should be that of a "Senior Security Auditor."
+Key Prompt Components:
+1. Role Definition: "You are a code security expert specializing in identifying hard-coded secrets."
+2. Task: "Analyze the provided code snippet. Identify all hard-coded values that appear to be secrets, credentials, internal URLs, or configuration parameters that should be environment variables."
+3. Constraints: "Do not list standard language keywords or safe defaults (like timeout=30). Focus on high-value secrets."
+4. Naming Convention: "Suggest environment variable names in UPPER_SNAKE_CASE that describe the value's role (e.g., AWS_ACCESS_KEY)".19
+Prompt Template:
+System: You are a backend security architect. Your goal is to prepare code for cloud deployment by identifying sensitive hard-coded values.
+User: Analyze the following code. Return a JSON list of secrets using the schema defined.
+Code:
+{file_content_chunk}
+This prompt, combined with the GBNF grammar, ensures the output is precise and directly usable by the patching engine.
+
+
+5. Semantic Analysis and Secret Detection
+
+
+This chapter details the mechanisms for traversing the repository and identifying secrets using the hybrid engine.
+
+
+5.1 Repository Ingestion and Traversal
+
+
+The input is a local folder. The traversal logic must be robust enough to handle real-world repository structures while ignoring noise.
+* Recursion: Utilize Python's os.walk or pathlib.Path.rglob to traverse directories.
+* Filtering (.gitignore): It is vital to respect .gitignore files. Analyzing node_modules or venv folders is a waste of compute resources and can lead to false positives. Libraries like pathspec should be used to load .gitignore patterns and filter the file list.21
+* Binary Exclusion: The LLM cannot process binary files. The ingestion step must detect binary files (e.g., by checking for null bytes in the first 1024 bytes) and exclude them.
+* Size Constraints: Very large files (e.g., package-lock.json or minified JS) should be skipped or processed with specific "line-by-line" regex only, as they are unlikely to contain developer-hardcoded secrets and will overflow the context window.22
+
+
+5.2 Context Management Strategies
+
+
+Code files can exceed the LLM's context window (e.g., a 2000-line file vs a 16k token limit).
+Chunking Strategy:
+1. Split by Lines: Divide the file into chunks of $N$ lines (e.g., 50 lines).
+2. Overlap: Include $M$ lines of overlap (e.g., 5 lines) to ensure context isn't lost at the boundary (e.g., a variable name on line 50 and its value on line 51).
+3. Coordinate Mapping: The analyzer must track the global line number. If Chunk 2 starts at line 51, and the LLM reports a secret on "local line 5", the system records "global line 56".
+Advanced Chunking (Tree-sitter): A superior approach uses tree-sitter to split code by functions or classes. This preserves semantic boundaries, ensuring the LLM sees a complete logical unit, which improves the accuracy of variable naming suggestions.10
+
+
+5.3 Deduplication and Registry Management
+
+
+A common issue in refactoring is "variable explosion," where the same secret used in multiple files gets assigned different environment variable names (e.g., DB_PASS_1, DB_PASS_2).
+Global Secret Registry:
+The system maintains a centralized state object during the run.
+   * Key: The raw hard-coded value (e.g., "s3cr3t").
+   * Value: The assigned environment variable name (e.g., DB_PASSWORD).
+   * Logic:
+   1. When a secret is found, check the registry.
+   2. If the value exists, return the existing Env Var Name.
+   3. If not, register the new name suggested by the LLM.
+   4. Collision Handling: If the LLM suggests API_KEY for "123" and later suggests API_KEY for "abc", the registry detects the collision (same name, different values). It resolves this by appending a suffix (API_KEY_2) or using the file scope (USER_SERVICE_API_KEY) to disambiguate.25
+
+
+6. Syntactic Transformation and Logic Preservation
+
+
+This section addresses the core constraint: "The anonymization should be done in such a way that it does not alter the logic of the code." This requires moving beyond string replacement to syntactic manipulation.
+
+
+6.1 The Risks of String Replacement
+
+
+Naive string replacement (code.replace("secret", "os.getenv(...)")) is dangerous.
+   * Partial Matches: Replacing port might corrupt support.
+   * Comments: Replacing secrets inside comments or documentation strings is unnecessary and potentially confusing.
+   * Scope: Replacing a variable name that is locally scoped vs globally scoped.
+To solve this, the system must use Abstract Syntax Trees (AST). An AST represents the code as a structured tree of nodes (Functions, Assignments, Literals). By modifying the tree, we guarantee structural integrity.27
+
+
+6.2 Python Refactoring with LibCST
+
+
+For Python, the ast module strips formatting (comments, whitespace). LibCST (Concrete Syntax Tree) is designed for refactoring as it preserves formatting.
+Refactoring Workflow:
+      1. Parse: tree = libcst.parse_module(source_code)
+      2. Locate: Implement a CSTTransformer. The transformer looks for String nodes that match the detected secret value AND are located on the identified line number.
+      3. Transform: Replace the String node with a Call node.
+      * From: 'my_secret'
+      * To: os.getenv('MY_SECRET_ENV', 'my_secret')
+      * Note: Providing the original value as a default logic (second argument to getenv) is a safe refactoring strategy that allows the code to run locally without an .env file immediately, though strictly speaking, for cloud readiness, it's often better to force the env var lookup. The user requirement implies extraction; thus os.getenv('VAR') is the standard target.
+      4. Import Injection: The transformer must also check if import os exists at the top of the file. If not, it must inject the import statement to prevent NameError.9
+
+
+6.3 Polyglot Refactoring with Tree-Sitter
+
+
+For languages like JavaScript, Java, or Go, tree-sitter provides a unified parsing interface.
+      * Querying: Tree-sitter allows "queries" (S-expressions) to find nodes.
+      * Query: (string_literal) @target
+      * Byte-Range Replacement: Tree-sitter returns the exact byte start and end indices of the node.
+      * Patching: The script constructs a "patch list" of byte ranges and replacement strings.
+      * JS: Replace bytes 10-25 with process.env.API_KEY.
+      * Java: Replace with System.getenv("API_KEY").
+      * Application: Apply patches from bottom to top (reverse order) to ensure that changing a line doesn't shift the offsets of subsequent changes.10
+
+
+6.4 Handling Complex Literals
+
+
+Not all secrets are simple strings.
+      * f-strings / Template Literals: url = f"https://api.com/{key}". The parser must identify if the secret is the whole string or just a part. The safest "logic preserving" strategy is to extract the entire literal if it contains a secret, rather than trying to surgically decompose a template string, which might introduce syntax errors.
+      * Concatenation: key = "part1" + "part2". The LLM might identify "part1part2". The refactoring engine needs to be sophisticated enough to recognize split literals or, more simply, flag complex cases for manual review in the "Obfuscated Values" log rather than attempting risky automated refactoring.19
+
+
+7. State Management and Artifact Generation
+
+
+The user mandates the creation of two specific files. This section defines their schema and generation logic.
+
+
+7.1 File 1: Real Values Collection (.env)
+
+
+This file is the "Secrets Artifact." It aggregates all extracted values into a format that can be directly used by the application runtime or imported into cloud secret managers (AWS Secrets Manager, Vault).
+Format: Standard .env (Dotenv).
+
+
+Code snippet
+
+
+
+
+# Generated by Local Anonymizer
+# Timestamp: 2023-10-27T10:00:00Z
+
+# File: src/database.py
+DB_PASSWORD=super_secret_password_123
+
+# File: src/integrations/stripe.js
+STRIPE_API_KEY=sk_test_XXXXXXXXXXXXXXXXXXXX
+
+      * Security Control: The script should automatically verify if .env is in .gitignore. If not, it should append it or warn the user. This prevents the "Real Values" file from being committed, which would defeat the purpose of the tool.30
+
+
+7.2 File 2: Obfuscated Values Collection (Mapping Log)
+
+
+This file is the "Audit Artifact." It provides a transparent record of every modification. It is crucial for debugging (if the code stops working) and for verifying that no false positives (non-secrets) were extracted.
+Format: JSON or CSV. JSON is preferred for hierarchical data.
+
+
+JSON
+
+
+
+
+{
+ "summary": {
+   "total_files_scanned": 45,
+   "secrets_identified": 12,
+   "execution_time_sec": 145
+ },
+ "mappings":
+}
+
+This artifact serves as the "Obfuscated Values" file, mapping the opaque tokens now in the code back to their original context.32
+
+
+8. Implementation Aspects to Take Into Account
+
+
+This chapter synthesizes the research into actionable advice for the coding phase.
+
+
+8.1 Performance Optimization
+
+
+Running a local LLM is computationally expensive.
+      * Batching: Do not instantiate the Llama class for every file. Keep the server running and send requests.
+      * Caching: Calculate the SHA-256 hash of file contents. If the hash hasn't changed since the last run, skip analysis.
+      * Filtering: Aggressively filter files. A 10MB XML file is likely data, not code, and unlikely to have hardcoded secrets that need refactoring in this manner.
+
+
+8.2 Error Handling and Rollback
+
+
+Refactoring is risky.
+      * Atomic Writes: Do not overwrite the original file until the refactored version is fully generated and verified (e.g., check for syntax errors using ast.parse(new_code)).
+      * Backup: Create a .bak copy of every file before modification.
+      * Dry Run Mode: The solution should support a --dry-run flag that generates the JSON mapping and .env file but does not modify the source code. This allows the user to review the LLM's decisions before committing to changes.
+
+
+8.3 Variable Naming Determinism
+
+
+LLMs are creative. One run might suggest DB_PASS, the next DATABASE_PASSWORD.
+      * Guidance: In the prompt, provide examples of the desired naming convention.
+      * Validation: The Python script must sanitize the suggested name (ensure only A-Z, 0-9, _) and check for reserved keywords.
+
+
+9. Conclusion
+
+
+The architectural specification presented herein fulfills the requirement for a secure, local, and logic-preserving code anonymization solution. By leveraging llama.cpp for semantic understanding and trusted AST parsers for syntactic manipulation, the system effectively bridges the gap between identifying secrets and safely removing them. The separation of concerns—Intelligence (LLM) vs. Execution (AST Script)—is the cornerstone of this approach, ensuring that the probabilistic nature of AI does not compromise the deterministic integrity of the codebase. The resulting artifacts (Sanitized Code, .env file, and Audit Log) provide a complete operational toolkit for preparing legacy codebases for the cloud environment.
+
+
+9.1 Recommended Technology Stack Summary
+
+
+      * Orchestration: Python 3.10+
+      * Inference Engine: llama.cpp (Server Mode)
+      * Model: DeepSeek-Coder-6.7B-Instruct (GGUF Quantized)
+      * LLM Interface: openai Python library (pointing to localhost) or llama-cpp-python.
+      * Code Parsing: libcst (Python), tree-sitter (Polyglot).
+      * UI/CLI: argparse or typer for command-line interaction.
+This report serves as the comprehensive input for the coding phase, providing all necessary algorithms, grammar definitions, and architectural constraints to build the solution.
+Works cited
+      1. Why does every LLM rewrite the entire file instead of editing certain parts? - Reddit, accessed November 26, 2025, https://www.reddit.com/r/MLQuestions/comments/1j867nu/why_does_every_llm_rewrite_the_entire_file/
+      2. AI Code Edit Formats Guide 2025: Diff vs Whole File vs Semantic - Morph, accessed November 26, 2025, https://www.morphllm.com/edit-formats
+      3. The Risks of Hardcoding Secrets in Code Generated by Language Learning Models, accessed November 26, 2025, https://cycode.com/blog/the-risks-of-hardcoding-secrets-in-code-generated-by-language-learning-models/
+      4. KatherLab/LLMAnonymizer-Publication: Anonymize Medical Documents using LLMs - GitHub, accessed November 26, 2025, https://github.com/KatherLab/LLMAnonymizer-Publication
+      5. Using a small local LLM (llama 3.1 8B) to anonymize data for a remote big LLM (ChatGPT/Claude Sonnet) | by Sacha Storz | Medium, accessed November 26, 2025, https://medium.com/@scmstorz/using-a-small-local-llm-llama-3-1-1d13223b2bbe
+      6. Aider LLM Leaderboards, accessed November 26, 2025, https://aider.chat/docs/leaderboards/
+      7. Use Llama.cpp — Lumen 0.10.1 documentation, accessed November 26, 2025, https://lumen.holoviz.org/lumen_ai/how_to/llm/llama_cpp.html
+      8. Protecting PII data with anonymization in LLM-based projects - The Software House, accessed November 26, 2025, https://tsh.io/blog/pii-anonymization-in-llm-projects
+      9. python - Parse a .py file, read the AST, modify it, then write back the modified source code, accessed November 26, 2025, https://stackoverflow.com/questions/768634/parse-a-py-file-read-the-ast-modify-it-then-write-back-the-modified-source-c
+      10. Python bindings to the Tree-sitter parsing library - GitHub, accessed November 26, 2025, https://github.com/tree-sitter/py-tree-sitter
+      11. examples/server/README.md · 178b1850ebd21b349cebbee887950e435c5aa2d3 · Till-Ole Herbst / Llama.Cpp - GitLab, accessed November 26, 2025, https://gitlab.informatik.uni-halle.de/ambcj/llama.cpp/-/blob/178b1850ebd21b349cebbee887950e435c5aa2d3/examples/server/README.md
+      12. ggml-org/llama.cpp: LLM inference in C/C++ - GitHub, accessed November 26, 2025, https://github.com/ggml-org/llama.cpp
+      13. OpenAI Compatible Web Server - llama-cpp-python, accessed November 26, 2025, https://llama-cpp-python.readthedocs.io/en/latest/server/
+      14. Python bindings for llama.cpp - GitHub, accessed November 26, 2025, https://github.com/abetlen/llama-cpp-python
+      15. Using llama-cpp-python grammars to generate JSON - Simon Willison: TIL, accessed November 26, 2025, https://til.simonwillison.net/llms/llama-cpp-python-grammars
+      16. llama.cpp/grammars/README.md at master · ggml-org/llama.cpp · GitHub, accessed November 26, 2025, https://github.com/ggml-org/llama.cpp/blob/master/grammars/README.md
+      17. Format LLM Output to Generate JSON | by Abdullah Şamil Güser - Medium, accessed November 26, 2025, https://medium.com/@abdullahsamilguser/format-llm-output-to-generate-json-6044bed6bd64
+      18. Using Grammar | node-llama-cpp, accessed November 26, 2025, https://node-llama-cpp.withcat.ai/guide/grammar
+      19. Teaching Code Refactoring using LLMs - arXiv, accessed November 26, 2025, https://arxiv.org/html/2508.09332v1
+      20. Ensuring Consistent LLM Outputs Using Structured Prompts - Ubiai, accessed November 26, 2025, https://ubiai.tools/ensuring-consistent-llm-outputs-using-structured-prompts-2/
+      21. A Python function to ignore a path with .git/info/exclude – alexwlchan, accessed November 26, 2025, https://alexwlchan.net/2020/a-python-function-to-ignore-a-path-with-git-info-exclude/
+      22. Excluding directories in os.walk - python - Stack Overflow, accessed November 26, 2025, https://stackoverflow.com/questions/19859840/excluding-directories-in-os-walk
+      23. ripgrep recursively searches directories for a regex pattern while respecting your gitignore - GitHub, accessed November 26, 2025, https://github.com/BurntSushi/ripgrep
+      24. split python source code into multiple files? - Stack Overflow, accessed November 26, 2025, https://stackoverflow.com/questions/12412595/split-python-source-code-into-multiple-files
+      25. Article: Dedup Algorithms - Using a Data Process Step (Combine and Split) to Remove Duplicates in a Document Cache - Boomi Community, accessed November 26, 2025, https://community.boomi.com/s/article/Dedup-Algorithms-Using-a-Data-Shape-Combine-and-Split-to-Remove-Duplicates-in-a-Document-Cache
+      26. Fastest algorithm to detect duplicate files - Stack Overflow, accessed November 26, 2025, https://stackoverflow.com/questions/53314863/fastest-algorithm-to-detect-duplicate-files
+      27. ast — Abstract syntax trees — Python 3.14.0 documentation, accessed November 26, 2025, https://docs.python.org/3/library/ast.html
+      28. Hijacking the AST to safely handle untrusted python - Two Six Technologies, accessed November 26, 2025, https://twosixtech.com/blog/hijacking-the-ast-to-safely-handle-untrusted-python/
+      29. Learn Python ASTs by building your own linter - DeepSource, accessed November 26, 2025, https://deepsource.com/blog/python-asts-by-building-your-own-linter
+      30. Best Practices for Environment-Specific Configurations - OneNine, accessed November 26, 2025, https://onenine.com/best-practices-for-environment-specific-configurations/
+      31. List of 6 most important things to consider for .env files - DEV Community, accessed November 26, 2025, https://dev.to/chrdek/list-of-6-most-important-things-to-consider-for-env-files-bmi
+      32. Elara: a simple open-source tool for anonymizing LLM prompts : r/LocalLLaMA - Reddit, accessed November 26, 2025, https://www.reddit.com/r/LocalLLaMA/comments/1i9aqo6/elara_a_simple_opensource_tool_for_anonymizing/
+      33. langtech-bsc/AnonymizationPipeline: Anonymization Pipeline for injesting data from outside of BSC that contains GDPR protected data. - GitHub, accessed November 26, 2025, https://github.com/langtech-bsc/AnonymizationPipeline
