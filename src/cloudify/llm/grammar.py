@@ -2,32 +2,15 @@
 
 # GBNF Grammar for secret extraction
 # Forces LLM to output valid JSON array of secret objects
-SECRET_EXTRACTION_GRAMMAR = r'''
-root   ::= "[" space (secret ("," space secret)*)? "]" space
-
-secret ::= "{" space
-           "\"line_number\"" space ":" space number "," space
-           "\"column_start\"" space ":" space number "," space
-           "\"column_end\"" space ":" space number "," space
-           "\"original_value\"" space ":" space string "," space
-           "\"suggested_env_var\"" space ":" space env_var_string "," space
-           "\"confidence\"" space ":" space confidence
-           "}" space
-
-string ::= "\"" chars "\"" space
-chars  ::= "" | char chars
-char   ::= [^"\\] | "\\" escape
-escape ::= ["\\nrt/]
-
-env_var_string ::= "\"" env_var_chars "\"" space
-env_var_chars  ::= env_var_char+
-env_var_char   ::= [A-Z0-9_]
-
-number     ::= [0-9]+
-confidence ::= "0" "." [0-9] [0-9]? | "1" "." "0" "0"? | "1" | "0"
-
-space ::= [ \t\n]*
-'''
+# Based on official llama.cpp json.gbnf syntax
+# NOTE: Must be single-line rules (no line continuations) for compatibility
+SECRET_EXTRACTION_GRAMMAR = r'''root ::= "[" ws (secret ("," ws secret)*)? "]" ws
+secret ::= "{" ws "\"line_number\"" ws ":" ws number "," ws "\"column_start\"" ws ":" ws number "," ws "\"column_end\"" ws ":" ws number "," ws "\"original_value\"" ws ":" ws string "," ws "\"suggested_env_var\"" ws ":" ws envvar "," ws "\"confidence\"" ws ":" ws confidence "}" ws
+string ::= "\"" ([^"\\] | "\\" ["\\/bfnrt])* "\"" ws
+envvar ::= "\"" [A-Z0-9_]+ "\"" ws
+number ::= [0-9]+
+confidence ::= "0" ("." [0-9]+)? | "1" ("." "0"+)?
+ws ::= [ \t\n]*'''
 
 # Simplified grammar (more permissive, for fallback)
 SECRET_EXTRACTION_GRAMMAR_SIMPLE = r'''

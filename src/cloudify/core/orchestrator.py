@@ -243,6 +243,7 @@ class Orchestrator:
             start_line=chunk.start_line,
             end_line=chunk.end_line,
             registry_context=registry_context,
+            use_grammar=self.config.llm.use_grammar,
         )
 
         self.audit_builder.record_llm_call(response.tokens_used)

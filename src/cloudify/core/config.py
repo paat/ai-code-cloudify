@@ -14,6 +14,7 @@ class LLMConfig:
     temperature: float = 0.1
     timeout: int = 120
     max_tokens: int = 2000
+    use_grammar: bool = True
 
 
 @dataclass
@@ -123,6 +124,7 @@ class CloudifyConfig:
         dry_run: bool = False,
         backup: bool = True,
         verbose: bool = False,
+        use_grammar: bool = True,
     ) -> "CloudifyConfig":
         """Create config from CLI arguments."""
         return cls(
@@ -130,7 +132,7 @@ class CloudifyConfig:
             output_dir=output_dir.resolve(),
             dry_run=dry_run,
             verbose=verbose,
-            llm=LLMConfig(url=llm_url, context_size=context_size),
+            llm=LLMConfig(url=llm_url, context_size=context_size, use_grammar=use_grammar),
             output=OutputConfig(backup=backup),
         )
 

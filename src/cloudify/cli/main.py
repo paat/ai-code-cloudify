@@ -74,6 +74,11 @@ def scan(
         "-v",
         help="Enable verbose output",
     ),
+    no_grammar: bool = typer.Option(
+        False,
+        "--no-grammar",
+        help="Disable GBNF grammar constraint (use if server doesn't support it)",
+    ),
 ) -> None:
     """
     Analyze repository for secrets without making changes.
@@ -90,6 +95,7 @@ def scan(
         context_size=context_size,
         dry_run=True,
         verbose=verbose,
+        use_grammar=not no_grammar,
     )
 
     orchestrator = Orchestrator(config)
@@ -153,6 +159,11 @@ def apply(
         "-v",
         help="Enable verbose output",
     ),
+    no_grammar: bool = typer.Option(
+        False,
+        "--no-grammar",
+        help="Disable GBNF grammar constraint (use if server doesn't support it)",
+    ),
 ) -> None:
     """
     Transform code to use environment variables.
@@ -170,6 +181,7 @@ def apply(
         dry_run=dry_run,
         backup=backup,
         verbose=verbose,
+        use_grammar=not no_grammar,
     )
 
     if not force and not dry_run:
